@@ -4,9 +4,22 @@ import { getDBInfo, initDB, runWithDB } from "./services/db";
 import { kBannerASCII } from "./utils/string";
 import { Logger } from "./utils/log";
 import { deleteFile } from "./utils/io";
+import { LLMProviderConfig } from "./core/llm";
+import { TTSProviderConfig } from "./core/tts";
+import { ConversationConfig } from "./core/conversation-session";
+import { HandoffConfig } from "./core/handoff-writer";
+import { DeviceProfile } from "./core/device-backend";
 
-export type MiGPTConfig = Omit<MyBotConfig, "speaker"> & {
-  speaker: Omit<AISpeakerConfig, "name">;
+export type MiGPTConfig = Omit<
+  MyBotConfig,
+  "speaker" | "llm" | "conversation" | "handoff"
+> & {
+  speaker: Omit<AISpeakerConfig, "name" | "conversation" | "handoff">;
+  llm?: LLMProviderConfig;
+  tts?: TTSProviderConfig;
+  conversation?: ConversationConfig;
+  handoff?: HandoffConfig;
+  device?: Partial<DeviceProfile>;
 };
 
 export class MiGPT {
@@ -42,9 +55,18 @@ export class MiGPT {
       "请使用 MiGPT.create() 获取客户端实例！"
     );
     const { speaker, ...myBotConfig } = config;
-    this.speaker = new AISpeaker(speaker);
+    this.speaker = new AISpeaker({
+      ...speaker,
+      conversation: config.conversation,
+      handoff: config.handoff,
+      ttsConfig: config.tts,
+      device: config.device,
+    });
     this.ai = new MyBot({
       ...myBotConfig,
+      llm: config.llm,
+      conversation: config.conversation,
+      handoff: config.handoff,
       speaker: this.speaker,
     });
   }

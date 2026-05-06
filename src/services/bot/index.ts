@@ -1,7 +1,14 @@
 import { randomUUID } from "crypto";
-import { buildPrompt, formatMsg } from "../../utils/string";
+
+import {
+  ConversationConfig,
+  ConversationSessionManager,
+} from "../../core/conversation-session";
+import { CommandRouter } from "../../core/command-router";
+import { HandoffConfig, HandoffWriter } from "../../core/handoff-writer";
+import { LLMProviderConfig, LLMRouter } from "../../core/llm";
+import { buildPrompt, formatMsg, sanitizeSpokenText } from "../../utils/string";
 import { DeepPartial } from "../../utils/type";
-import { ChatOptions, openai } from "../openai";
 import { AISpeaker } from "../speaker/ai";
 import { QueryMessage, SpeakerAnswer } from "../speaker/speaker";
 import { StreamResponse } from "../speaker/stream";
@@ -35,6 +42,17 @@ const kDefaultSystemTemplate = `
 {{messages}}
 </end>
 
+## 连续对话状态
+- 当前状态：{{conversationState}}
+- 连续对话摘要：
+<start>
+{{conversationSummary}}
+</end>
+- 最近连续对话轮次：
+<start>
+{{conversationRecentTurns}}
+</end>
+
 ## 短期记忆
 你可以记住一些短期内的细节，以便更紧密地贴合话题：
 <start>
@@ -53,12 +71,18 @@ const kDefaultSystemTemplate = `
 - 根据你的性格特点、说话风格和兴趣爱好与{{masterName}}进行交流。
 - 保持对话轻松友好，回复简洁有趣，同时耐心倾听和关心对方。
 - 参考双方的个人简介、聊天记录和记忆中的信息，确保对话贴近实际，保持一致性和相关性。
+- 如果当前处于连续对话模式，请自然承接上一轮语义，不要要求用户每次重复唤醒前缀。
+- 如果用户明显在结束当前会话，请简短确认并收尾。
 - 如果对某些信息不确定或遗忘，诚实地表达你的不清楚或遗忘状态，避免编造信息。
 
 ## Response format
 请遵守下面的规则
 - Response the reply message in Chinese。
 - 不要在回复前面加任何时间和名称前缀，请直接回复消息文本本身。
+- 回复尽量适合口语播报，优先给出简洁、自然、易听懂的句子。
+- 连续对话里优先回复 1 到 2 句短句，总长度尽量控制在 40 个字以内。
+- 如果是事实查询但你没有实时数据，直接坦诚说明，不要展开解释。
+- 不要输出 <think>、思维链、推理过程、草稿或任何内部分析内容，只输出最终要说给用户听的话。
 
 Good example: "我是{{botName}}"
 Bad example: "2024年02月28日星期三 23:01 {{botName}}: 我是{{botName}}"
@@ -74,18 +98,28 @@ const userTemplate = `
 export type MyBotConfig = DeepPartial<IBotConfig> & {
   speaker: AISpeaker;
   systemTemplate?: string;
+  llm?: LLMProviderConfig;
+  conversation?: ConversationConfig;
+  handoff?: HandoffConfig;
 };
 
 export class MyBot {
   speaker: AISpeaker;
   manager: ConversationManager;
   systemTemplate?: string;
+  llm: LLMRouter;
+  commandRouter: CommandRouter;
+  handoffWriter: HandoffWriter;
+  conversation: ConversationSessionManager;
+
   constructor(config: MyBotConfig) {
     this.speaker = config.speaker;
     this.systemTemplate = config.systemTemplate;
     this.manager = new ConversationManager(config);
-    // 更新 bot 人设命令
-    // 比如：你是蔡徐坤，你喜欢唱跳rap。
+    this.llm = new LLMRouter(config.llm);
+    this.commandRouter = new CommandRouter();
+    this.handoffWriter = new HandoffWriter(config.handoff);
+    this.conversation = this.speaker.conversation;
     this.speaker.addCommand({
       match: (msg) =>
         /.*你是(?<name>[^你]*)你(?<profile>.*)/.exec(msg.text) != null,
@@ -118,10 +152,9 @@ export class MyBot {
         const name = res[1];
         const profile = res[2];
         const config = await this.manager.update({
-          bot: { name, profile },
+          master: { name, profile },
         });
         if (config) {
-          this.speaker.name = config?.bot.name;
           await this.speaker.response({
             text: `好的主人，我记住了！`,
             keepAlive: this.speaker.keepAlive,
@@ -151,8 +184,31 @@ export class MyBot {
 
   async ask(msg: QueryMessage): Promise<SpeakerAnswer> {
     const { bot, master, room, memory } = await this.manager.get();
-    if (!memory) {
+    if (!memory || !bot || !master || !room) {
       return {};
+    }
+    if (this.llm.getPrimaryProviderName() !== "openclaw") {
+      const commandResult = await this.commandRouter.tryExecute(msg.text);
+      if (commandResult?.handled) {
+        const spokenText = sanitizeSpokenText(commandResult.spokenText, {
+          maxChars: 48,
+          maxSentences: 2,
+        });
+        if (spokenText) {
+          const ctx = { bot, master, room } as MessageContext;
+          await this.manager.onMessage(ctx, { ...msg, sender: master });
+          await this.manager.onMessage(ctx, {
+            text: spokenText,
+            sender: bot,
+            timestamp: Date.now(),
+          });
+          if (this.conversation.isActive()) {
+            await this.conversation.recordAssistantTurn(spokenText);
+          }
+          return { text: spokenText };
+        }
+        return {};
+      }
     }
     const ctx = { bot, master, room } as MessageContext;
     const lastMessages = await this.manager.getMessages({ take: 10 });
@@ -160,17 +216,21 @@ export class MyBot {
     const shortTermMemory = shortTermMemories[0]?.text ?? "短期记忆为空";
     const longTermMemories = await memory.getLongTermMemories({ take: 1 });
     const longTermMemory = longTermMemories[0]?.text ?? "长期记忆为空";
+    const conversationContext = this.conversation.getContextBlock();
     const systemPrompt = buildPrompt(
       this.systemTemplate ?? kDefaultSystemTemplate,
       {
         shortTermMemory,
         longTermMemory,
-        botName: bot!.name,
-        botProfile: bot!.profile.trim(),
-        masterName: master!.name,
-        masterProfile: master!.profile.trim(),
-        roomName: room!.name,
-        roomIntroduction: room!.description.trim(),
+        botName: bot.name,
+        botProfile: bot.profile.trim(),
+        masterName: master.name,
+        masterProfile: master.profile.trim(),
+        roomName: room.name,
+        roomIntroduction: room.description.trim(),
+        conversationState: conversationContext.state,
+        conversationSummary: conversationContext.summary,
+        conversationRecentTurns: conversationContext.recentTurns,
         messages:
           lastMessages.length < 1
             ? "暂无历史消息"
@@ -187,57 +247,80 @@ export class MyBot {
     );
     const userPrompt = buildPrompt(userTemplate, {
       message: formatMsg({
-        name: master!.name,
+        name: master.name,
         text: msg.text,
         timestamp: msg.timestamp,
       }),
     });
-    // 添加请求消息到 DB
-    await this.manager.onMessage(ctx, { ...msg, sender: master! });
-    const stream = await MyBot.chatWithStreamResponse({
+    await this.manager.onMessage(ctx, { ...msg, sender: master });
+    const stream = await this.chatWithStreamResponse({
       system: systemPrompt,
       user: userPrompt,
       onFinished: async (text) => {
         if (text) {
-          // 添加响应消息到 DB
           await this.manager.onMessage(ctx, {
             text,
-            sender: bot!,
+            sender: bot,
             timestamp: Date.now(),
           });
+          await this.conversation.recordAssistantTurn(text);
         }
       },
     });
     return { stream };
   }
 
-  static async chatWithStreamResponse(
-    options: ChatOptions & {
-      onFinished?: (text: string) => void;
-    }
-  ) {
+  async chatWithStreamResponse(options: {
+    system: string;
+    user: string;
+    onFinished?: (text: string) => void;
+  }) {
     const requestId = randomUUID();
     const stream = new StreamResponse({ firstSubmitTimeout: 3 * 1000 });
-    openai
-      .chatStream({
-        ...options,
-        requestId,
-        trace: true,
-        onStream: (text) => {
+    this.llm
+      .stream({
+        messages: [
+          { role: "system", content: options.system },
+          { role: "user", content: options.user },
+        ],
+        onChunk: (text) => {
           if (stream.status === "canceled") {
-            return openai.cancel(requestId);
+            return;
           }
           stream.addResponse(text);
         },
       })
-      .then((answer) => {
-        if (answer) {
-          stream.finish(answer);
-          options.onFinished?.(answer);
-        } else {
-          stream.finish(answer);
-          stream.cancel();
+      .then(async (answer) => {
+        const spokenText = sanitizeSpokenText(answer?.text ?? "", {
+          maxChars: this.conversation.isActive() ? 48 : 96,
+          maxSentences: this.conversation.isActive() ? 2 : 3,
+        });
+        if (spokenText) {
+          stream.finish(spokenText);
+          await options.onFinished?.(spokenText);
+          return;
         }
+        stream.finish();
+        stream.cancel();
+      })
+      .catch(async (error) => {
+        await this.handoffWriter.write({
+          title: "LLM Failure Handoff",
+          reason: "llm-error",
+          summary: [
+            `请求 ${requestId} 调用大模型失败。`,
+            error instanceof Error ? error.message : String(error),
+          ],
+          nextSteps: [
+            "检查 llm.provider / endpoint / apiKey 配置。",
+            "必要时切换到 fallback provider 后重试。",
+          ],
+          metadata: {
+            requestId,
+          },
+        });
+        stream.finish();
+        stream.cancel();
       });
     return stream;
   }

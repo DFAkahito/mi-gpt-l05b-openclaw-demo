@@ -1,21 +1,14 @@
-import OpenAI, { AzureOpenAI } from "openai";
-import {
-  ChatCompletionMessageParam,
-  ChatCompletionTool,
-} from "openai/resources";
-
-import { kEnvs } from "../utils/env";
+import { LLMProviderConfig, LLMRouter } from "../core/llm";
 import { withDefault } from "../utils/base";
-import { ChatCompletionCreateParamsBase } from "openai/resources/chat/completions";
-import { Logger } from "../utils/log";
-import { kProxyAgent } from "./proxy";
+import { kEnvs } from "../utils/env";
 import { isNotEmpty } from "../utils/is";
+import { Logger } from "../utils/log";
 
 export interface ChatOptions {
   user: string;
   system?: string;
-  model?: ChatCompletionCreateParamsBase["model"];
-  tools?: Array<ChatCompletionTool>;
+  model?: string;
+  tools?: unknown[];
   jsonMode?: boolean;
   requestId?: string;
   trace?: boolean;
@@ -26,79 +19,86 @@ class OpenAIClient {
   traceInput = false;
   traceOutput = true;
   private _logger = Logger.create({ tag: "Open AI" });
+  private _router?: LLMRouter;
+  private _canceled = new Set<string>();
 
-  deployment?: string;
+  private _getConfig(): LLMProviderConfig {
+    const fallbacks =
+      kEnvs.LLM_FALLBACK_PROVIDER &&
+      kEnvs.LLM_FALLBACK_MODEL &&
+      kEnvs.LLM_FALLBACK_API_KEY
+        ? [
+            {
+              provider: kEnvs.LLM_FALLBACK_PROVIDER as LLMProviderConfig["provider"],
+              model: kEnvs.LLM_FALLBACK_MODEL,
+              apiKey: kEnvs.LLM_FALLBACK_API_KEY,
+              baseURL: kEnvs.LLM_FALLBACK_BASE_URL,
+            },
+          ]
+        : [];
 
-  private _client?: OpenAI;
+    return {
+      provider: (kEnvs.LLM_PROVIDER as LLMProviderConfig["provider"]) ?? "openai",
+      model: kEnvs.LLM_MODEL ?? kEnvs.OPENAI_MODEL ?? "gpt-4o-mini",
+      apiKey: kEnvs.LLM_API_KEY ?? kEnvs.OPENAI_API_KEY,
+      baseURL: kEnvs.LLM_BASE_URL ?? process.env.OPENAI_BASE_URL,
+      fallbacks,
+    };
+  }
+
   private _init() {
-    this.deployment = kEnvs.AZURE_OPENAI_DEPLOYMENT;
-    if (!this._client) {
-      this._client = kEnvs.AZURE_OPENAI_API_KEY
-        ? new AzureOpenAI({
-            httpAgent: kProxyAgent,
-            deployment: this.deployment,
-          })
-        : new OpenAI({ httpAgent: kProxyAgent });
+    if (!this._router) {
+      this._router = new LLMRouter(this._getConfig());
     }
   }
 
-  private _abortCallbacks: Record<string, VoidFunction> = {
-    // requestId: abortStreamCallback
-  };
+  private _isCanceled(requestId?: string) {
+    return !!requestId && this._canceled.has(requestId);
+  }
 
   cancel(requestId: string) {
-    this._init();
-    if (this._abortCallbacks[requestId]) {
-      this._abortCallbacks[requestId]();
-      delete this._abortCallbacks[requestId];
+    if (requestId) {
+      this._canceled.add(requestId);
     }
   }
 
   async chat(options: ChatOptions) {
     this._init();
-    let {
-      user,
-      system,
-      tools,
-      jsonMode,
-      requestId,
-      trace = false,
-      model = this.deployment ?? kEnvs.OPENAI_MODEL ?? "gpt-4o",
-    } = options;
+    const { user, system, requestId, trace = false, model } = options;
+    if (requestId) {
+      this._canceled.delete(requestId);
+    }
     if (trace && this.traceInput) {
       this._logger.log(
-        `🔥 onAskAI\n🤖️ System: ${system ?? "None"}\n😊 User: ${user}`.trim()
+        `馃敟 onAskAI\n馃锔?System: ${system ?? "None"}\n馃槉 User: ${user}`.trim()
       );
     }
-    const systemMsg: ChatCompletionMessageParam[] = isNotEmpty(system)
-      ? [{ role: "system", content: system! }]
-      : [];
-    let signal: AbortSignal | undefined;
-    if (requestId) {
-      const controller = new AbortController();
-      this._abortCallbacks[requestId] = () => controller.abort();
-      signal = controller.signal;
+    try {
+      const result = await this._router!.stream({
+        messages: [
+          ...(isNotEmpty(system) ? [{ role: "system" as const, content: system! }] : []),
+          { role: "user" as const, content: user },
+        ],
+        onChunk: undefined,
+      });
+      if (this._isCanceled(requestId)) {
+        return undefined;
+      }
+      if (trace && this.traceOutput) {
+        this._logger.log(`鉁?Answer: ${result.text ?? "None"}`.trim());
+      }
+      return {
+        content: withDefault(result.text, undefined),
+        model: model ?? result.model,
+      };
+    } catch (error) {
+      this._logger.error("LLM 鍝嶅簲寮傚父", error);
+      return undefined;
+    } finally {
+      if (requestId) {
+        this._canceled.delete(requestId);
+      }
     }
-    const chatCompletion = await this._client!.chat.completions.create(
-      {
-        model,
-        tools,
-        messages: [...systemMsg, { role: "user", content: user }],
-        response_format: jsonMode ? { type: "json_object" } : undefined,
-      },
-      { signal }
-    ).catch((e) => {
-      this._logger.error("LLM 响应异常", e);
-      return null;
-    });
-    if (requestId) {
-      delete this._abortCallbacks[requestId];
-    }
-    const message = chatCompletion?.choices?.[0]?.message;
-    if (trace && this.traceOutput) {
-      this._logger.log(`✅ Answer: ${message?.content ?? "None"}`.trim());
-    }
-    return message;
   }
 
   async chatStream(
@@ -107,63 +107,46 @@ class OpenAIClient {
     }
   ) {
     this._init();
-    let {
-      user,
-      system,
-      tools,
-      jsonMode,
-      requestId,
-      onStream,
-      trace = false,
-      model = this.deployment ?? kEnvs.OPENAI_MODEL ?? "gpt-4o",
-      enableSearch = kEnvs.QWEN_ENABLE_SEARCH,
-    } = options;
+    const { user, system, requestId, onStream, trace = false } = options;
+    if (requestId) {
+      this._canceled.delete(requestId);
+    }
     if (trace && this.traceInput) {
       this._logger.log(
-        `🔥 onAskAI\n🤖️ System: ${system ?? "None"}\n😊 User: ${user}`.trim()
+        `馃敟 onAskAI\n馃锔?System: ${system ?? "None"}\n馃槉 User: ${user}`.trim()
       );
     }
-    const systemMsg: ChatCompletionMessageParam[] = isNotEmpty(system)
-      ? [{ role: "system", content: system! }]
-      : [];
-    const stream = await this._client!.chat.completions.create({
-      model,
-      tools,
-      stream: true,
-      messages: [...systemMsg, { role: "user", content: user }],
-      response_format: jsonMode ? { type: "json_object" } : undefined,
-      ...(enableSearch && { enable_search: true })
-    }).catch((e) => {
-      this._logger.error("LLM 响应异常", e);
-      return null;
-    });
-    if (!stream) {
-      return;
-    }
-    if (requestId) {
-      this._abortCallbacks[requestId] = () => stream.controller.abort();
-    }
     let content = "";
-    for await (const chunk of stream) {
-      const text = chunk.choices[0]?.delta?.content || "";
-      const aborted =
-        requestId && !Object.keys(this._abortCallbacks).includes(requestId);
-      if (aborted) {
-        content = "";
-        break;
+    try {
+      const result = await this._router!.stream({
+        messages: [
+          ...(isNotEmpty(system) ? [{ role: "system" as const, content: system! }] : []),
+          { role: "user" as const, content: user },
+        ],
+        onChunk: (text) => {
+          if (this._isCanceled(requestId)) {
+            return;
+          }
+          content += text;
+          onStream?.(text);
+        },
+      });
+      if (this._isCanceled(requestId)) {
+        return undefined;
       }
-      if (text) {
-        onStream?.(text);
-        content += text;
+      const finalText = content || result.text;
+      if (trace && this.traceOutput) {
+        this._logger.log(`鉁?Answer: ${finalText ?? "None"}`.trim());
+      }
+      return withDefault(finalText, undefined);
+    } catch (error) {
+      this._logger.error("LLM 鍝嶅簲寮傚父", error);
+      return undefined;
+    } finally {
+      if (requestId) {
+        this._canceled.delete(requestId);
       }
     }
-    if (requestId) {
-      delete this._abortCallbacks[requestId];
-    }
-    if (trace && this.traceOutput) {
-      this._logger.log(`✅ Answer: ${content ?? "None"}`.trim());
-    }
-    return withDefault(content, undefined);
   }
 }
 

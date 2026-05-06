@@ -74,6 +74,18 @@ export const readStringSync = (filePath: string) =>
 export const writeString = (filePath: string, content: string) =>
   writeFile(filePath, content, "utf8");
 
+export const appendString = (filePath: string, content: string) => {
+  const dirname = path.dirname(filePath);
+  if (!fs.existsSync(dirname)) {
+    fs.mkdirSync(dirname, { recursive: true });
+  }
+  return new Promise<boolean>((resolve) => {
+    fs.appendFile(filePath, content, "utf8", (err) => {
+      resolve(err ? false : true);
+    });
+  });
+};
+
 export const readJSON = async (filePath: string) =>
   jsonDecode(await readString(filePath));
 

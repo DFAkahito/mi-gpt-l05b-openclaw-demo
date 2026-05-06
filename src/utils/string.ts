@@ -2,26 +2,23 @@ import { version } from "../../package.json";
 
 export const kVersion = version;
 
-export const kAreYouOK = "¿ʞо ∩оʎ ǝɹɐ"; // are you ok?
+export const kAreYouOK = "驴蕿芯 鈭┬臼?菨晒蓯"; // are you ok?
 
 export const kBannerASCII = `
 
 / $$      /$$ /$$   /$$$$$$  /$$$$$$$ /$$$$$$$$$
 | $$$    /$$$|__/ /$$__  $$| $$__  $$|__  $$__/
-| $$$$  /$$$$ /$$| $$  \\__/| $$  \\ $$   | $$   
-| $$ $$/$$ $$| $$| $$ /$$$$| $$$$$$$/   | $$   
-| $$  $$$| $$| $$| $$|_  $$| $$____/    | $$   
-| $$\\  $ | $$| $$| $$  \\ $$| $$         | $$   
-| $$ \\/  | $$| $$|  $$$$$$/| $$         | $$   
-|__/     |__/|__/ \\______/ |__/         |__/                         
-                                                                                                                 
+| $$$$  /$$$$ /$$| $$  \\__/| $$  \\ $$   | $$
+| $$ $$/$$ $$| $$| $$ /$$$$| $$$$$$$/   | $$
+| $$  $$$| $$| $$| $$|_  $$| $$____/    | $$
+| $$\\  $ | $$| $$| $$  \\ $$| $$         | $$
+| $$ \\/  | $$| $$|  $$$$$$/| $$         | $$
+|__/     |__/|__/ \\______/ |__/         |__/
+
          MiGPT v1.0.0  by: del.wang
 
 `.replace("1.0.0", kVersion);
 
-/**
- * 转北京时间：2023年12月12日星期二 12:46
- */
 export function toUTC8Time(date: Date) {
   return date.toLocaleString("zh-CN", {
     year: "numeric",
@@ -66,11 +63,75 @@ export function formatDateTime(date: Date) {
   return `${year}/${month}/${day} ${hours}:${minutes}:${seconds}`;
 }
 
-/**
- * 移除文字中的不发音字符（emoji）
- */
 export function removeEmojis(text: string) {
   const emojiRegex =
     /[\u{1F600}-\u{1F64F}\u{1F300}-\u{1F5FF}\u{1F680}-\u{1F6FF}\u{1F1E0}-\u{1F1FF}\u{2600}-\u{26FF}\u{2700}-\u{27BF}]/gu;
   return text.replace(emojiRegex, "");
+}
+
+export function sanitizeSpokenText(
+  text: string,
+  options?: {
+    maxChars?: number;
+    maxSentences?: number;
+  }
+) {
+  const { maxChars = 96, maxSentences = 3 } = options ?? {};
+  const normalized = removeEmojis(text)
+    .replace(/<think>[\s\S]*?(<\/think>|$)/gi, " ")
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/`([^`]*)`/g, "$1")
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+    .replace(/^[\s>*#+-]+/gm, "")
+    .replace(/^\d+\.\s*/gm, "")
+    .replace(/\r/g, " ")
+    .replace(/\n+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  if (!normalized) {
+    return "";
+  }
+
+  const sentences = normalized
+    .split(/(?<=[。！？?!])/)
+    .map((item) => item.trim())
+    .filter(Boolean);
+  const limitedBySentence =
+    sentences.length > 0
+      ? sentences.slice(0, Math.max(1, maxSentences)).join("")
+      : normalized;
+  const limitedByLength = limitedBySentence.slice(0, maxChars).trim();
+  const finalText = limitedByLength.replace(/[，。、；;,:\s]+$/g, "").trim();
+
+  if (!finalText) {
+    return "";
+  }
+  if (looksLikeTechnicalSpokenReply(finalText)) {
+    return "这次没有处理成功，请再说一遍。";
+  }
+  if (finalText.length < limitedBySentence.length) {
+    return /[。！？?!]$/.test(finalText) ? finalText : `${finalText}。`;
+  }
+  return finalText;
+}
+
+function looksLikeTechnicalSpokenReply(text: string) {
+  const normalized = text.trim();
+  if (!normalized) {
+    return false;
+  }
+  if (/^no response from\b/i.test(normalized)) {
+    return true;
+  }
+  if (/^openclaw error[:\s]/i.test(normalized)) {
+    return true;
+  }
+  return (
+    /openclaw/i.test(normalized) &&
+    (!/[\u4e00-\u9fff]/.test(normalized) ||
+      /(response|error|gateway|provider|request|status|tool|model|api)/i.test(
+        normalized
+      ))
+  );
 }

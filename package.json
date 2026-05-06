@@ -23,18 +23,26 @@
     "home-assistant"
   ],
   "scripts": {
-    "start": "node ./app.js",
+    "start": "node --env-file=.env ./app.js",
     "dev": "node --env-file=.env ./app.js",
-    "build": "npx -y prisma generate && rm -rf dist && tsup",
+    "build": "npx -y prisma generate && node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\" && tsup",
+    "test:bridge": "node --import tsx --test tests/speaker-bridge.spec.ts",
+    "test:commands": "node --import tsx --test tests/command-router.spec.ts",
+    "probe:same-turn": "powershell -ExecutionPolicy Bypass -File .\\scripts\\probe-xiaoai.ps1 -Mode same-turn",
+    "probe:wake-question": "powershell -ExecutionPolicy Bypass -File .\\scripts\\probe-xiaoai.ps1 -Mode wake-question",
+    "probe:enter-then-question": "powershell -ExecutionPolicy Bypass -File .\\scripts\\probe-xiaoai.ps1 -Mode enter-then-question",
+    "probe:question-only": "powershell -ExecutionPolicy Bypass -File .\\scripts\\probe-xiaoai.ps1 -Mode question-only",
+    "probe:native-audio": "powershell -ExecutionPolicy Bypass -File .\\scripts\\probe-xiaoai.ps1 -Mode native-audio",
     "db:gen": "npx -y prisma migrate dev --name init",
-    "db:reset": "rm -f .mi.json .bot.json prisma/app.db prisma/app.db-journal",
+    "db:reset": "node -e \"['.mi.json','.bot.json','prisma/app.db','prisma/app.db-journal'].forEach((p)=>{try{require('fs').rmSync(p,{force:true})}catch{}})\"",
     "prepublish": "npm run build",
-    "postinstall": "npx -y prisma migrate dev --name hello"
+    "postinstall": "npx -y prisma generate"
   },
   "dependencies": {
     "@prisma/client": "^5.14.0",
     "fs-extra": "^11.2.0",
     "mi-service-lite": "^3.1.0",
+    "node-edge-tts": "^1.2.10",
     "openai": "^4.56.0",
     "prisma": "^5.14.0",
     "proxy-agent": "^6.4.0"
@@ -42,6 +50,7 @@
   "devDependencies": {
     "@types/fs-extra": "^11.0.4",
     "@types/node": "^20.4.9",
+    "@types/ws": "^8.18.1",
     "tsup": "^8.0.1",
     "tsx": "^4.11.0",
     "typescript": "^5.3.3"
